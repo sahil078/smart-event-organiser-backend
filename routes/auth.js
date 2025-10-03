@@ -1,6 +1,6 @@
 const express = require('express');
 const router = express.Router();
-const { supabase } = require('../lib/supabase');
+const { supabase, adminSupabase } = require('../lib/supabase');
 
 function isValidEmail(email) {
   return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -43,6 +43,34 @@ router.post('/login', async (req, res) => {
         .from('users')
         .update({ last_login: new Date().toISOString() })
         .eq('id', user.id);
+    }
+
+    // Auto-accept pending invitations
+    try {
+      const { data: pendingInvites } = await adminSupabase
+        .from('event_invitations')
+        .select('*')
+        .eq('email', email)
+        .eq('status', 'pending');
+
+      if (pendingInvites?.length) {
+        for (const inv of pendingInvites) {
+          await adminSupabase
+            .from('event_collaborators')
+            .insert([{ event_id: inv.event_id, user_id: user.id }]);
+        }
+        await adminSupabase
+          .from('event_invitations')
+          .update({
+            status: 'accepted',
+            accepted_at: new Date().toISOString()
+          })
+          .eq('email', email)
+          .eq('status', 'pending');
+        console.log(`[INVITES] Auto‑accepted ${pendingInvites.length} for ${email}`);
+      }
+    } catch (e) {
+      console.warn('[INVITES] auto-accept failed:', e.message);
     }
 
     const token = Buffer.from(`${user.id}:${email}`).toString('base64');

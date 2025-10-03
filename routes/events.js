@@ -2,6 +2,23 @@ const express = require('express');
 const router = express.Router();
 const { adminSupabase } = require('../lib/supabase');
 
+// Add helper to extract userId (optional auth)
+function getUserId(req) {
+  try {
+    const raw = req.headers.authorization?.replace('Bearer ', '');
+    if (!raw) return null;
+    const decoded = Buffer.from(raw, 'base64').toString('ascii');
+    const [userId] = decoded.split(':');
+    return userId || null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidEmail(email) {
+  return typeof email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 // All endpoints are now public
 
 // PUBLIC: list all events
@@ -29,7 +46,11 @@ router.get('/:id', async (req, res) => {
   try {
     const { data: event, error } = await adminSupabase
       .from('events')
-      .select('*, event_collaborators(user:users(id,email))')
+      .select(`
+        *,
+        event_collaborators ( user:users ( id, email ) ),
+        event_invitations ( id, email, status, created_at, accepted_at, invited_by )
+      `)
       .eq('id', req.params.id)
       .single();
     
@@ -164,6 +185,160 @@ router.post('/:id/collaborators', async (req, res) => {
   } catch (e) {
     console.error('[EVENTS] collaborator add error:', e);
     res.status(500).json({ error: 'Failed to add collaborator' });
+  }
+});
+
+// NEW: list invitations for an event
+router.get('/:id/invitations', async (req, res) => {
+  try {
+    const { data, error } = await adminSupabase
+      .from('event_invitations')
+      .select('*')
+      .eq('event_id', req.params.id)
+      .order('created_at', { ascending: false });
+    if (error) return res.status(500).json({ error: 'Failed to fetch invitations' });
+    res.json(data || []);
+  } catch (e) {
+    console.error('[INVITES] list error:', e);
+    res.status(500).json({ error: 'Failed to fetch invitations' });
+  }
+});
+
+// NEW: create invitation
+router.post('/:id/invitations', async (req, res) => {
+  try {
+    const userId = getUserId(req); // optional (can enforce later)
+    const { email } = req.body || {};
+    if (!isValidEmail(email)) {
+      return res.status(422).json({ error: 'Invalid email' });
+    }
+
+    // Check duplicate collaborator
+    const { data: existingCollab } = await adminSupabase
+      .from('event_collaborators')
+      .select('id, user:users(email)')
+      .eq('event_id', req.params.id);
+
+    if (existingCollab?.some(c => c.user?.email === email)) {
+      return res.status(409).json({ error: 'Already a collaborator' });
+    }
+
+    // Prevent duplicate pending invite
+    const { data: dupPending } = await adminSupabase
+      .from('event_invitations')
+      .select('id')
+      .eq('event_id', req.params.id)
+      .eq('email', email)
+      .eq('status', 'pending')
+      .maybeSingle();
+
+    if (dupPending) {
+      return res.status(409).json({ error: 'Invitation already pending' });
+    }
+
+    const insertRow = {
+      event_id: req.params.id,
+      email,
+      invited_by: userId,
+      status: 'pending'
+    };
+
+    const { data: invite, error } = await adminSupabase
+      .from('event_invitations')
+      .insert([insertRow])
+      .select()
+      .single();
+
+    if (error) {
+      console.error('[INVITES] create error:', error);
+      return res.status(500).json({ error: 'Failed to create invitation' });
+    }
+
+    console.log(`[EMAIL] Simulated invite: to=${email} event=${req.params.id}`);
+
+    res.status(201).json(invite);
+  } catch (e) {
+    console.error('[INVITES] create error:', e);
+    res.status(500).json({ error: 'Failed to create invitation' });
+  }
+});
+
+// ACCEPT invitation (creates collaborator)
+router.post('/:eventId/invitations/:inviteId/accept', async (req, res) => {
+  try {
+    const authedUser = getUserId(req);
+
+    // Load invite
+    const { data: invite, error: invErr } = await adminSupabase
+      .from('event_invitations')
+      .select('*')
+      .eq('id', req.params.inviteId)
+      .eq('event_id', req.params.eventId)
+      .single();
+
+    if (invErr || !invite) {
+      return res.status(404).json({ error: 'Invitation not found' });
+    }
+    if (invite.status !== 'pending') {
+      return res.status(409).json({ error: 'Invitation already processed' });
+    }
+
+    // Load user by auth or email
+    let targetUserId = authedUser;
+    if (!targetUserId) {
+      // Try find user by invite email
+      const { data: userRow } = await adminSupabase
+        .from('users')
+        .select('id')
+        .eq('email', invite.email)
+        .maybeSingle();
+      targetUserId = userRow?.id || null;
+    }
+
+    if (!targetUserId) {
+      return res.status(400).json({ error: 'User must log in first' });
+    }
+
+    // Ensure the email of invite matches authed user's email (safety)
+    const { data: authUser } = await adminSupabase
+      .from('users')
+      .select('email')
+      .eq('id', targetUserId)
+      .single();
+
+    if (!authUser || authUser.email.toLowerCase() !== invite.email.toLowerCase()) {
+      return res.status(403).json({ error: 'Not allowed to accept this invite' });
+    }
+
+    // Insert collaborator (idempotent)
+    const { error: collabErr } = await adminSupabase
+      .from('event_collaborators')
+      .insert([{ event_id: invite.event_id, user_id: targetUserId }]);
+
+    if (collabErr && !/duplicate/i.test(collabErr.message)) {
+      console.error('[INVITES] collab insert error:', collabErr);
+      return res.status(500).json({ error: 'Failed to add collaborator' });
+    }
+
+    // Update invitation
+    const { data: updated, error: updErr } = await adminSupabase
+      .from('event_invitations')
+      .update({
+        status: 'accepted',
+        accepted_at: new Date().toISOString()
+      })
+      .eq('id', invite.id)
+      .select()
+      .single();
+
+    if (updErr) {
+      return res.status(500).json({ error: 'Failed to update invitation' });
+    }
+
+    res.json({ invitation: updated });
+  } catch (e) {
+    console.error('[INVITES] accept error:', e);
+    res.status(500).json({ error: 'Failed to accept invitation' });
   }
 });
 
